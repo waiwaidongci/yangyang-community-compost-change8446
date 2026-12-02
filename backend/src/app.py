@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, fan, reviews, runs
 from src.security import require
 
 
@@ -39,7 +39,7 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, fan.router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +60,24 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/shift-log-windows",
+        "fan_dispatch": {
+            "dispatch_route": "/api/fan-orders",
+            "receipt_route": "/api/fan-orders/{order_id}/receipt",
+            "sheds_route": "/api/compost-sheds",
+            "seal_route": "/api/compost-sheds/{shed}/shift/seal",
+            "handover_route": "/api/compost-sheds/{shed}/handover",
+            "finalize_route": "/api/compost-sheds/{shed}/handover/finalize",
+            "masked_recompute_route": "/api/runs/{run_id}/fan-recompute",
+            "rules": [
+                "suspected_change_may_dispatch_fan_first",
+                "one_open_order_per_shed_no_repeat_dispatch",
+                "receipt_records_actual_start_stop_slots_or_not_executed",
+                "fan_period_temperature_humidity_excluded_from_detection_and_holdout_weight_retained",
+                "no_new_current_shift_orders_after_seal",
+                "successor_follows_unreceipted_orders_handover_reports_progress_only",
+                "recompute_and_finalize_after_late_records_complete_keep_original_reason_and_actuals",
+            ],
+        },
     }
 
 

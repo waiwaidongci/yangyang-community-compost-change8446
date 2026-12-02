@@ -55,6 +55,20 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 验证时可将额度设为 0、1、4，确认耗用数及未派发量；以固定无变化输入检查零候选行为；打乱行顺序并重新计算可比较断点槽号，移除任何中间槽号可复核间断处理。
 
+## 风机派单与班次交接
+
+疑似变点不必等审核定案，值班组可先按棚派一张风机开机单处置。该闭环由 `backend/migrations/002_fan_workflow.sql` 的 `fan_orders` 与 `shift_handovers` 承载，规则与接口如下：
+
+1. **先派单**：`POST /api/fan-orders`（`analyst`/`reviewer`） body 至少给 `shed`（棚号），可带 `run_id`/`dataset_id`、`candidate_slot`、`shift`、`reason` 与 `Idempotency-Key`。带 `run_id` 时自动取该运行最强候选作为派单缘由（显式 `candidate_slot` 优先）；缘由写入订单且后续不可改。资源别名 `/api/fan-order`、`/api/fan-dispatches`、`/api/dispatch-orders` 同构。
+2. **同棚去重、重试不重复出单**：同一 `shed` 同时只允许一张 `status='dispatched'` 的单，数据库用部分唯一索引 `fan_orders_one_open_per_shed` 兜底。已有未回执单时，再次派单（含换 `shift`、不同幂等键、并发重试）返回原单（HTTP 200，`created=false`）；相同 `Idempotency-Key` 重放也返回原单。新单返回 201。
+3. **回执记实做**：`POST /api/fan-orders/{id}/receipt`（别名 `/receipts`、`/ack`）。已执行：`{"status":"executed","start_slot":40,"stop_slot":52}`（也接受 `result/outcome`、`fan_start_slot/fan_stop_slot/open_slot/close_slot` 等别名），要求开停槽位齐全且 `start<=stop`，并落在关联批次槽号范围内；未执行：`{"status":"not_executed"}`。重复提交完全相同回执幂等返回；不同回执返回 409 `receipt_finalized`。
+4. **开机区间屏蔽温湿度、称重照用**：回执中的实际开停区间进入重算时，`src/domain/algorithm.py` 仅把区间内 `shed_air_c`、`shed_rh_pct` 从发现、留出确认与通道尺度估计中剔除（某半窗无有效读数时该通道对比记 0），`cart_inbound_kg` 始终全量参与，权重通道分数与未屏蔽时逐位一致。只读预览：`POST /api/runs/{run_id}/fan-recompute`，返回带 `fan_masking` 诊断的重算结果。
+5. **封班停发当班单**：`POST /api/compost-sheds/{shed}/shift/seal`（body 可带 `shift`、`note`；别名 `.../seal-shift`，另有 `POST /api/shifts/seal`）。封班后向同一 `shift` 派单返回 409 `shift_sealed`；未带 `shift` 时统一归到 `default` 班。封班报告 `GET /api/compost-sheds/{shed}/handover?shift=...`（别名 `.../shift-handover`、`GET /api/shift-handovers?shed=...`）只给处置进度：总数、已回执/已执行/未执行、未回执单清单与文字摘要；未回执单由接班人照单跟进。
+6. **晚到记录齐了再重算定案**：一个班的全部订单都有回执后，若该班已封班，最后一张回执会在独立事务里触发重算定案；也可显式 `POST /api/compost-sheds/{shed}/handover/finalize`（body 带 `shift`，别名 `.../finalize`、`POST /api/shift-handovers/finalize`）。仍有未回执单时返回 409 `records_incomplete` 并列出单号。定案结果存 `shift_handovers.final_report`：包含屏蔽重算指标与全部记录、原运行候选、重算候选、以及**逐单保留的派单缘由和回执实做（开停槽位或未执行）台账** `dispatch_records`。即使原变点在屏蔽后消失，台账与原始候选照样保留；未关联批次的手工单则按台账直接定案归档。重复封班/定案幂等，已定案的交班不会被封班重试降级。
+7. **查询与审计**：`GET /api/fan-orders? shed=&status=&shift=&limit=&offset=`、`GET /api/fan-orders/{id}`、`GET /api/compost-sheds`（各棚单数/未回执数/封班与定案数）；派单、去重抑制、回执、封班、定案均写 `audit_events`，审核员可经 `GET /api/audit` 查看。
+
+领域规则为纯函数（`src/domain/fan.py` 与 `algorithm.evaluate(..., exclusion_intervals=...)`），`backend/tests/domain_fan_test.py` 与 `backend/tests/api_fan_openapi_test.py` 不依赖数据库/Redis，可在 `backend/` 下直接 `python -m pytest tests/ -q` 运行；端到端 52 项检查覆盖登录鉴权、既有 CUSUM→审核→发布流程回归、去重/封班/回执/自动定案与屏蔽数值。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -70,10 +84,11 @@ curl --fail http://127.0.0.1:18299/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法（含风机区间温湿度屏蔽）、复核门槛、样本与风机交班纯规则（`fan.py`）。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；风机派单/回执/交班见 `routes/fan.py`、`schemas/fan.py`、`services/fan.py`、`models/fan_orders.py`、`models/shift_handovers.py`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束（`002_fan_workflow.sql` 为派单与交班表）。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 为不依赖外部服务的领域与 OpenAPI 接线测试（`python -m pytest tests/ -q`）。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 
